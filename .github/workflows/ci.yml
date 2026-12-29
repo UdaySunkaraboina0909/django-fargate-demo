@@ -1,0 +1,48 @@
+# Runs on every push and pull request: tests first, then a Docker build.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read        # the workflow only needs to read the code
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4                 # get the code
+      - uses: actions/setup-python@v5             # install Python 3.12
+        with:
+          python-version: "3.12"
+          cache: pip                              # reuse downloaded packages between runs
+      - run: pip install -r requirements.txt
+      - run: python manage.py check               # Django's own configuration checks
+        env:
+          DJANGO_DEBUG: "1"
+      - run: python manage.py makemigrations --check --dry-run   # fail if a model change has no migration
+        env:
+          DJANGO_DEBUG: "1"
+      - run: python manage.py test                # the test suite, on SQLite
+        env:
+          DJANGO_DEBUG: "1"
+
+  build:
+    needs: test                                   # only build an image from code that passed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t django-fargate-demo:${{ github.sha }} .
+      # Smoke test: start the container and call the health check.
+      - run: |
+          docker run -d --name demo -p 8000:8000 \
+            -e DJANGO_SECRET_KEY=ci-only -e DJANGO_ALLOWED_HOSTS=localhost \
+            -e RUN_MIGRATIONS=1 django-fargate-demo:${{ github.sha }}
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:8000/healthz; then exit 0; fi
+            sleep 2
+          done
+          docker logs demo
+          exit 1
