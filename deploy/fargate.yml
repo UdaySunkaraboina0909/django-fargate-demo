@@ -1,0 +1,274 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Django API on ECS Fargate behind an Application Load Balancer, with CPU-based
+  auto scaling, CloudWatch logs and one alarm. Uses an existing VPC and two
+  public subnets (the default VPC works), so there is no NAT gateway to pay for.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy into. The default VPC is fine for a demo.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two public subnets in different Availability Zones.
+  ImageUri:
+    Type: String
+    Description: Full image URI in ECR, e.g. 123456789012.dkr.ecr.ap-south-1.amazonaws.com/django-fargate-demo:abc123
+  DatabaseUrlSecretArn:
+    Type: String
+    Default: ""
+    Description: >
+      Optional. ARN of a Secrets Manager secret whose value is a DATABASE_URL
+      (postgres://user:password@host:5432/name). Leave empty to run on SQLite
+      inside the container, which loses its data on every restart: demo only.
+  MinTasks:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  MaxTasks:
+    Type: Number
+    Default: 4
+    MinValue: 1
+  TargetCpuPercent:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 90
+    Description: Average CPU the service scales to hold.
+
+Conditions:
+  HasDatabase: !Not [!Equals [!Ref DatabaseUrlSecretArn, ""]]
+  # SQLite lives in one container, so more than one task would mean more than one database.
+  SingleTaskOnly: !Equals [!Ref DatabaseUrlSecretArn, ""]
+
+Resources:
+  # ---------------------------------------------------------------- secrets
+  DjangoSecretKey:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Django SECRET_KEY for the demo service
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------- logs
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------- network
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the internet to the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow traffic to the tasks only from the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8000
+      TargetType: ip                      # Fargate tasks register by IP address
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"                     # let in-flight requests finish during a deploy
+
+  # HTTP only, to keep the demo free of a domain and certificate. For real use,
+  # add an HTTPS listener with an ACM certificate and redirect port 80 to it.
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------- permissions
+  # Used by ECS itself to pull the image, write logs and read the two secrets.
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-app-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DjangoSecretKey
+                  - !If [HasDatabase, !Ref DatabaseUrlSecretArn, !Ref "AWS::NoValue"]
+
+  # The role the application code runs as. It has no permissions: the app calls no AWS APIs.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+
+  # ---------------------------------------------------------------- service
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings:
+        - Name: containerInsights
+          Value: disabled                 # extra cost; turn on when needed
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"                          # 0.25 vCPU
+      Memory: "512"                       # MiB
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: web
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+          Environment:
+            - Name: DJANGO_ALLOWED_HOSTS
+              Value: !GetAtt LoadBalancer.DNSName
+            - Name: RUN_MIGRATIONS
+              Value: !If [SingleTaskOnly, "1", "0"]   # with a real database, migrate as a one-off task
+          Secrets:
+            - Name: DJANGO_SECRET_KEY
+              ValueFrom: !Ref DjangoSecretKey
+            - !If
+              - HasDatabase
+              - Name: DATABASE_URL
+                ValueFrom: !Ref DatabaseUrlSecretArn
+              - !Ref "AWS::NoValue"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: web
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref MinTasks
+      TaskDefinition: !Ref TaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100        # start the new task before stopping the old one
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true                  # a deploy that never becomes healthy rolls itself back
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED         # public subnets without NAT: needed to pull the image
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - ContainerName: web
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------- auto scaling
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${Service.Name}
+      MinCapacity: !Ref MinTasks
+      MaxCapacity: !If [SingleTaskOnly, 1, !Ref MaxTasks]
+
+  CpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: hold-average-cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: !Ref TargetCpuPercent
+        ScaleOutCooldown: 60              # add capacity quickly
+        ScaleInCooldown: 300              # remove it slowly
+
+  # ---------------------------------------------------------------- alarm
+  ServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The service returned 5xx responses for three minutes in a row
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt LoadBalancer.LoadBalancerFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      # Add AlarmActions with an SNS topic ARN to be notified.
+
+Outputs:
+  Url:
+    Description: Open this address, then add /healthz or /api/tasks/
+    Value: !Sub http://${LoadBalancer.DNSName}
+  LogGroupName:
+    Value: !Ref LogGroup
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
