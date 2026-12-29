@@ -1,0 +1,31 @@
+# Local development: the API with PostgreSQL.
+#   docker compose up --build
+#   curl http://localhost:8000/healthz
+services:
+  web:
+    build: .
+    environment:
+      DJANGO_DEBUG: "1"
+      DATABASE_URL: postgres://demo:demo@db:5432/demo   # local-only credentials
+      RUN_MIGRATIONS: "1"
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:
