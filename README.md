@@ -189,8 +189,9 @@ It does not deploy. Deploying from CI means giving GitHub an AWS role (through O
 | Test suite (9 tests) | Passes on Python 3.12 with SQLite |
 | App under gunicorn with production settings | Run locally: health check, API, static files and host rejection all behave as described |
 | CloudFormation template | Passes `cfn-lint`. **Not yet deployed to an AWS account** |
-| Dockerfile and Compose file | Checked by reading and by YAML parsing. **Not yet built**: no Docker on the machine this was written on |
-| CI workflow | Parses as YAML. **Not yet run on GitHub** |
+| Docker image | Built by the CI pipeline on every push, then started and called on `/healthz` |
+| Compose file with PostgreSQL | Parses as YAML. **Not yet run** |
+| CI workflow | Runs on GitHub Actions: both jobs pass |
 | PostgreSQL | Not yet run against; the tests use SQLite |
 
 ## What is deliberately left out
